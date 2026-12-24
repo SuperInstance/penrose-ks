@@ -1,9 +1,9 @@
 //! # penrose-ks
 //!
-//! Pattern-forming PDEs on Penrose tiling graphs — the Kuramoto-Sivashinsky
-//! equation and its relatives on an aperiodic substrate.
+//! Pattern-forming PDEs on Penrose tiling graphs: the Swift-Hohenberg
+//! equation today, Kuramoto-Sivashinsky as the goal the name points at.
 //!
-//! ## The problem
+//! ## The idea
 //!
 //! The Kuramoto-Sivashinsky (KS) equation
 //!
@@ -11,42 +11,83 @@
 //! ∂u/∂t = −u·∇u − ∇²u − ∇⁴u
 //! ```
 //!
-//! is the canonical model of spatiotemporal chaos in 1D and 2D. On a
-//! periodic grid, Fourier analysis diagonalizes the linear terms and
-//! the FFT makes simulation trivial. On a Penrose tiling, there is
-//! no translation invariance — the Laplacian spectrum is multifractal
-//! (Sire & Mosseri 1989) and no Fourier transform exists.
-//!
-//! This crate replaces the continuous Laplacian with the graph
-//! Laplacian of the Penrose tiling and studies what happens.
+//! is a canonical model of spatiotemporal chaos. On a periodic grid,
+//! Fourier analysis diagonalizes its linear terms. A Penrose tiling has no
+//! translation invariance, so this crate replaces the continuous Laplacian
+//! with the graph Laplacian of the tiling.
 //!
 //! ## What works
 //!
 //! - **Graph Laplacian**: combinatorial L = D − A on the tiling edges.
-//!   Sparse (each vertex has 3–4 neighbors), positive semi-definite.
-//! - **Swift-Hohenberg equation**: ∂u/∂t = εu − (q₀² + ∇²)²u − u³.
-//!   The canonical pattern-forming PDE. On the Penrose graph, patterns
-//!   nucleate on the aperiodic lattice rather than a crystal — spots,
-//!   stripes, and labyrinthine states with quasicrystalline symmetry.
-//!   RK4 time-stepping.
+//!   Sparse (vertex degrees 3 to 7 away from the patch edge), positive
+//!   semi-definite.
+//! - **Swift-Hohenberg equation**: ∂u/∂t = εu − (q₀² + ∇²)²u − u³, stepped
+//!   with RK4. From noise, a sign-changing pattern grows whose Rayleigh
+//!   quotient sits near q₀².
 //!
-//! ## What is hard
+//! ## What is not here
 //!
-//! - **KS advection**: u·∇u on a graph requires a directional derivative.
-//!   The Penrose tiling has edges in 5 directions (the ζₖ vectors), so
-//!   a proper graph advection operator needs a least-squares gradient
-//!   reconstruction at each vertex. This is future work.
-//!
-//! ## The physics question
-//!
-//! On a periodic grid, KS chaos has a well-studied energy cascade:
-//! long-wavelength instability feeds short-wavelength dissipation via
-//! the −∇² − ∇⁴ terms. On a Penrose tiling, the "wavelengths" are
-//! replaced by the multifractal Laplacian spectrum. Does the cascade
-//! still exist? What does "laminar" vs "turbulent" mean on an
-//! aperiodic substrate? This crate is the tool for asking.
+//! - **The KS equation itself is not implemented.** u·∇u on a graph needs a
+//!   directional derivative; on the tiling that means reconstructing a
+//!   gradient at each vertex from edges in five directions.
 
-use phi_lattice::{p3_edges, penrose_patch_p3, LayeredWindow};
+use phi_lattice::{p3_edges, phason_patch_p3, LayeredWindow, Pentagon};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+/// de Bruijn's four windows P, −φP, φP, −P. (`LayeredWindow::penrose` in
+/// phi-lattice 0.5.2 uses P, φP, φ²P, φ³P, which is not the Penrose tiling.)
+fn penrose_windows() -> LayeredWindow {
+    let pentagon = |power, turned: bool| {
+        let mut p = Pentagon::phi_scaled(power);
+        if turned {
+            p.rotation = std::f64::consts::PI;
+        }
+        p
+    };
+    LayeredWindow {
+        pentagons: [
+            pentagon(0, false),
+            pentagon(1, true),
+            pentagon(1, false),
+            pentagon(0, true),
+        ],
+    }
+}
+
+/// A generic internal-space shift of the windows, which keeps lattice points
+/// off their boundaries.
+const WINDOW_OFFSET: [f64; 2] = [1.414_213e-4, 1.732_051e-4];
+
+/// Indices of the largest connected component, in increasing order.
+fn largest_component(adjacency: &[Vec<usize>]) -> Vec<usize> {
+    let mut seen = vec![false; adjacency.len()];
+    let mut best = Vec::new();
+    for start in 0..adjacency.len() {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut part = vec![start];
+        let mut next = 0;
+        while next < part.len() {
+            for &j in &adjacency[part[next]] {
+                if !seen[j] {
+                    seen[j] = true;
+                    part.push(j);
+                }
+            }
+            next += 1;
+        }
+        if part.len() > best.len() {
+            best = part;
+        }
+    }
+    best.sort_unstable();
+    best
+}
 
 /// A Penrose tiling graph: vertices, edges, and the combinatorial Laplacian.
 pub struct PenroseGraph {
@@ -61,57 +102,43 @@ pub struct PenroseGraph {
 impl PenroseGraph {
     /// Build a Penrose tiling graph at the given radius.
     ///
-    /// Radius 2 gives ~150 vertices. Radius 3 gives ~850.
-    /// Vertices with no edges (boundary artifacts of the finite
-    /// cut-and-project patch) are excluded.
+    /// Radius 2 gives 136 vertices, radius 3 gives 276, radius 4 gives 496.
+    /// The graph is the largest connected piece of the finite
+    /// cut-and-project patch; its outer edge is ragged.
+    ///
+    /// # Panics
+    ///
+    /// If `radius < 1`.
     pub fn new(radius: i32) -> Self {
-        let window = LayeredWindow::penrose();
-        let patch = penrose_patch_p3(&window, radius);
+        assert!(radius >= 1, "radius must be at least 1, got {radius}");
+        // A constant phason displacement of −s is the same as shifting the
+        // windows by s.
+        let patch = phason_patch_p3(&penrose_windows(), radius, &|_| {
+            [-WINDOW_OFFSET[0], -WINDOW_OFFSET[1]]
+        });
         let (edges, _) = p3_edges(&patch);
 
-        // Keep only vertices that participate in at least one edge.
-        let has_edges: Vec<bool> = {
-            let mut flags = vec![false; patch.len()];
-            for &(i, j) in &edges {
-                flags[i] = true;
-                flags[j] = true;
-            }
-            flags
-        };
-        let remap: Vec<Option<usize>> = {
-            let mut map = Vec::with_capacity(patch.len());
-            let mut next = 0usize;
-            for &flag in &has_edges {
-                if flag {
-                    map.push(Some(next));
-                    next += 1;
-                } else {
-                    map.push(None);
-                }
-            }
-            map
-        };
-
-        let n: usize = remap.iter().filter(|&m| m.is_some()).count();
-        let mut positions = vec![(0.0f64, 0.0f64); n];
-        let mut adjacency = vec![Vec::new(); n];
-
-        for (i, &(z, _)) in patch.iter().enumerate() {
-            if let Some(new_i) = remap[i] {
-                positions[new_i] = z.physical();
-            }
-        }
-
+        let mut all = vec![Vec::new(); patch.len()];
         for &(i, j) in &edges {
-            let (ni, nj) = (remap[i].unwrap(), remap[j].unwrap());
-            adjacency[ni].push(nj);
-            adjacency[nj].push(ni);
+            all[i].push(j);
+            all[j].push(i);
         }
+        let keep = largest_component(&all);
+
+        let mut remap = vec![usize::MAX; patch.len()];
+        for (new, &old) in keep.iter().enumerate() {
+            remap[old] = new;
+        }
+        let positions = keep.iter().map(|&i| patch[i].0.physical()).collect();
+        let adjacency = keep
+            .iter()
+            .map(|&i| all[i].iter().map(|&j| remap[j]).collect())
+            .collect();
 
         Self {
             positions,
             adjacency,
-            n,
+            n: keep.len(),
         }
     }
 
@@ -143,7 +170,12 @@ impl PenroseGraph {
     /// Apply the combinatorial graph Laplacian L = D − A.
     ///
     /// (Lu)_i = deg(i)·u_i − Σ_{j∈N(i)} u_j
+    ///
+    /// # Panics
+    ///
+    /// If `u.len()` differs from [`Self::vertex_count`].
     pub fn laplacian(&self, u: &[f64]) -> Vec<f64> {
+        assert_eq!(u.len(), self.n, "need one value per vertex");
         let mut result = vec![0.0; self.n];
         for i in 0..self.n {
             let deg = self.adjacency[i].len() as f64;
@@ -171,17 +203,16 @@ impl PenroseGraph {
         lambda
     }
 
-    /// Choose q₀² for Swift-Hohenberg pattern formation.
+    /// Default q₀² for Swift-Hohenberg pattern formation: the mean Laplacian
+    /// eigenvalue, tr L / n, which is the average degree (about 4). The
+    /// unstable band then sits inside the spectrum.
     ///
-    /// Returns 0.0, which targets the low-frequency end of the Laplacian
-    /// spectrum. These modes always exist (the constant mode has λ_L = 0)
-    /// and have good spectral weight under random initial conditions.
-    /// The Penrose Laplacian spectrum is multifractal with large gaps,
-    /// so mid-spectrum choices often fall in a gap with no nearby
-    /// eigenvalue to excite.
+    /// Choosing 0 instead makes the constant mode the fastest grower, and
+    /// the field coarsens towards a near-uniform state.
     pub fn optimal_q0_squared(&self) -> f64 {
-        0.0
+        self.avg_degree()
     }
+
     /// Apply L² (the bi-Laplacian) by composing L with itself.
     pub fn bilaplacian(&self, u: &[f64]) -> Vec<f64> {
         let lu = self.laplacian(u);
@@ -209,10 +240,8 @@ impl PenroseGraph {
 /// ∂u/∂t = εu − (q₀²I − L)²u − u³
 ///       = εu − q₀⁴u + 2q₀²Lu − L²u − u³
 ///
-/// The linear operator has maximum growth rate at the eigenvalue of L
-/// nearest to q₀² — on a periodic grid this selects a single mode |k|=q₀,
-/// but on the Penrose graph the multifractal spectrum may select a
-/// band of modes.
+/// The linear operator has maximum growth rate at the eigenvalues of L
+/// nearest to q₀².
 pub struct SwiftHohenberg {
     graph: PenroseGraph,
     /// Distance from onset (control parameter).
@@ -230,13 +259,12 @@ pub struct SwiftHohenberg {
 impl SwiftHohenberg {
     /// Create a new Swift-Hohenberg simulation on a Penrose graph.
     ///
-    /// If `q0_squared` is `None`, uses the middle of the Laplacian
-    /// spectrum (via [`PenroseGraph::optimal_q0_squared`]) so that
-    /// unstable modes exist for any ε > 0.
+    /// If `q0_squared` is `None`, uses the mean Laplacian eigenvalue
+    /// (via [`PenroseGraph::optimal_q0_squared`]).
     ///
     /// # Arguments
     ///
-    /// * `radius` — tiling patch radius (2 = ~150 vertices, 3 = ~700)
+    /// * `radius` — tiling patch radius, at least 1 (see [`PenroseGraph::new`])
     /// * `epsilon` — distance from onset (small positive, e.g. 0.1)
     /// * `q0_squared` — preferred Laplacian eigenvalue, or `None` for auto
     /// * `seed` — random seed for initial noise
@@ -255,15 +283,18 @@ impl SwiftHohenberg {
         let stiffest = epsilon + (q0_squared + lambda_max).powi(2);
         let dt = 2.0 / stiffest;
 
-        // Initial noise: deterministic pseudo-random from seed.
-        let mut u = vec![0.0; graph.vertex_count()];
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for val in u.iter_mut() {
-            state ^= state >> 33;
-            state = state.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-            state ^= state >> 33;
-            *val = (state as f64 / u64::MAX as f64 - 0.5) * 0.01;
-        }
+        // Initial noise: deterministic pseudo-random from seed (splitmix64,
+        // so that every seed, 0 included, gives noise).
+        let mut state = seed;
+        let u = (0..graph.vertex_count())
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) as f64 / u64::MAX as f64 - 0.5) * 0.01
+            })
+            .collect();
 
         Self {
             graph,
@@ -511,5 +542,69 @@ mod tests {
             "variance diverged: {}",
             v_late
         );
+    }
+
+    /// A Penrose rhomb tiling has vertex degrees 3 to 7 (lower only at the
+    /// ragged edge of a finite patch) and is bipartite.
+    #[test]
+    fn graph_is_a_penrose_tiling() {
+        let g = PenroseGraph::new(4);
+        assert!(g.max_degree() <= 7, "max degree {}", g.max_degree());
+        for i in 0..g.vertex_count() {
+            let (x, y) = g.position(i);
+            if x.hypot(y) < 6.0 {
+                assert!(g.adjacency[i].len() >= 3, "interior degree < 3 at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn graph_is_connected() {
+        let g = PenroseGraph::new(3);
+        let mut seen = vec![false; g.vertex_count()];
+        let mut stack = vec![0];
+        seen[0] = true;
+        while let Some(i) = stack.pop() {
+            for &j in &g.adjacency[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn seed_zero_gives_noise() {
+        // Uniform noise of width 0.01 has variance ≈ 8e-6.
+        assert!(SwiftHohenberg::new(2, 0.3, None, 0).variance() > 1e-6);
+    }
+
+    /// With the default q0 the unstable modes sit mid-spectrum, so the
+    /// result is a sign-changing pattern, not a uniform state.
+    #[test]
+    fn default_forms_a_pattern_near_q0() {
+        let mut sh = SwiftHohenberg::new(2, 0.3, None, 3);
+        sh.advance((100.0 / sh.dt) as usize);
+        let n = sh.u().len() as f64;
+        let mean = sh.u().iter().sum::<f64>() / n;
+        assert!(mean.abs() < 0.05, "mean {mean}");
+        assert!(sh.variance() > 0.02, "variance {}", sh.variance());
+        let q = sh.graph.rayleigh_quotient(sh.u());
+        assert!((q - sh.q0_squared).abs() < 0.5, "quotient {q}");
+    }
+
+    #[test]
+    #[should_panic(expected = "radius")]
+    fn radius_zero_is_rejected() {
+        PenroseGraph::new(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "one value per vertex")]
+    fn laplacian_rejects_wrong_length() {
+        let g = PenroseGraph::new(1);
+        g.laplacian(&vec![0.0; g.vertex_count() + 1]);
     }
 }
