@@ -1,0 +1,16 @@
+[package]
+name = "penrose-ks"
+version = "0.1.0"
+edition = "2021"
+authors = ["Casey Digennaro"]
+license = "MIT"
+description = "Kuramoto-Sivashinsky and pattern-forming PDEs on Penrose tiling graphs — aperiodic substrate dynamics"
+repository = "https://github.com/SuperInstance/penrose-ks"
+keywords = ["penrose", "quasicrystal", "pde", "kuramoto", "swift-hohenberg"]
+categories = ["mathematics", "science"]
+
+[dependencies]
+phi-lattice = "0.5.2"
+
+[dev-dependencies]
+# zero external deps beyond phi-lattice
