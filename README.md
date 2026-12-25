@@ -3,6 +3,30 @@
 Pattern formation on a Penrose tiling: a lattice that never repeats, so no
 Fourier transform does the work for you.
 
+## Install
+
+```sh
+cargo add penrose-ks
+```
+
+or in Cargo.toml:
+
+```toml
+[dependencies]
+penrose-ks = "0.2.1"
+```
+
+Latest release: **0.2.1** — [docs.rs](https://docs.rs/penrose-ks) · [source](https://github.com/SuperInstance/penrose-ks) · [version history](#version-history)
+
+## Version history
+
+| Version | Released | What changed |
+|---|---|---|
+| 0.2.1 | 2026-12-25 | Released 2026-12-25. |
+| 0.2.0 | 2026-12-25 | Released 2026-12-25. |
+| 0.1.0 | 2026-12-24 | Released 2026-12-24. |
+
+
 The graph Laplacian of a Penrose P3 patch stands in for ∇², and the
 Swift-Hohenberg equation
 
